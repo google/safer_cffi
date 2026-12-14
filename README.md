@@ -107,8 +107,13 @@ access and manipulation.
 
     *   `with_len(len)` → `&[T]` — shared slice view for any `len: L` where
         `L: CBufLen`.
+    *   `try_with_len(len)` → `Option<&[T]>` — fallible variant that returns
+        `None` instead of panicking on negative or oversized lengths, and
+        instead of returning `&[]` on a null pointer with a non-zero length.
     *   `with_len_mut(len)` → `&mut [T]` — mutable slice view for any `len: L`
         where `L: CBufLen`.
+    *   `try_with_len_mut(len)` → `Option<&mut [T]>` — fallible variant of
+        `with_len_mut`.
     *   `as_vec_mut(&mut len)` → `CVecRefMut<'_, T, L>` — mutable vector handle
         for any `L: CBufLen` where `A = LibcAlloc`.
     *   `as_vec_mut_in(&mut len, alloc)` → `CVecRefMut<'_, T, L, A>` — mutable

@@ -206,8 +206,9 @@ const fn const_min_u128(a: u128, b: u128) -> u128 {
 /// A `#[repr(transparent)]` wrapper around `*mut T` for use in `#[repr(C)]`
 /// structs.
 ///
-/// `CBufPtr` provides [`with_len`](Self::with_len) to get a `&[T]` slice,
-/// [`with_len_mut`](Self::with_len_mut) to get a `&mut [T]` slice,
+/// `CBufPtr` provides [`with_len`](Self::with_len) / [`try_with_len`](Self::try_with_len) to get a
+/// `&[T]` slice, [`with_len_mut`](Self::with_len_mut) /
+/// [`try_with_len_mut`](Self::try_with_len_mut) to get a `&mut [T]` slice,
 /// [`as_vec_mut`](Self::as_vec_mut) to create a [`CVecRefMut`] handle,
 /// and [`clone_and_leak`](Self::clone_and_leak) to clone a Rust slice into a
 /// C-allocated buffer.
@@ -288,25 +289,62 @@ impl<T, A: Allocator> CBufPtr<T, A> {
     ///
     /// # Safety
     ///
-    /// `len` must be at most as long as the array pointed to by `self.ptr`.
+    /// Same safety requirements as [`try_with_len`](Self::try_with_len).
     ///
     /// # Panics
     ///
-    /// Panics if `len` is negative or exceeds the maximum safe slice length.
+    /// Panics if `len` is negative or exceeds the maximum safe slice length. Use
+    /// [`try_with_len`](Self::try_with_len) to return `None` instead of panicking; note that on a
+    /// null pointer with `len > 0`, `with_len` returns `&[]` whereas `try_with_len` returns `None`.
     pub unsafe fn with_len<L: CBufLen>(&self, len: L) -> &[T] {
         let Ok(len): Result<usize, _> = len.try_into() else {
             panic!("CBufPtr: len is negative");
         };
-        if self.ptr.is_null() || len == 0 {
+        if self.ptr.is_null() {
             return &[];
         }
-        assert!(
-            len <= max_slice_len::<T>(),
-            "CBufPtr: len {len} exceeds maximum safe slice length"
-        );
-        // SAFETY: The caller guarantees that `self.ptr` points to at least `len` initialised
-        // elements of type `T`. `&self` ties the lifetime of the returned slice to the borrow.
-        unsafe { core::slice::from_raw_parts(self.ptr, len) }
+        // SAFETY: The caller satisfies `with_len`'s `# Safety` contract, which matches
+        // `try_with_len`.
+        unsafe { self.try_with_len(len) }
+            .unwrap_or_else(|| panic!("CBufPtr: len {len} exceeds maximum safe slice length"))
+    }
+
+    /// Fallibly create a shared (read-only) slice view with the given element length.
+    ///
+    /// Returns `Some(&[])` when `len == 0` (even if `self` is null). Returns `None` without
+    /// panicking if `len` is negative, cannot be converted to `usize`, exceeds
+    /// `isize::MAX as usize / size_of::<T>()`, or if `self` is null while `len > 0`.
+    ///
+    /// Prefer this over [`with_len`](Self::with_len) at `extern "C"` boundaries where `len` comes
+    /// from a C caller and an invalid length should return an error instead of aborting.
+    ///
+    /// # Safety
+    ///
+    /// If `self` is non-null and `len` converts to a `usize` in
+    /// `1..=isize::MAX as usize / size_of::<T>()`:
+    /// - `self` must be properly aligned for `T`, point to a single live allocation containing at
+    ///   least `len` consecutively initialized elements of `T`, and remain live (not deallocated) and
+    ///   valid for reads of `len * size_of::<T>()` bytes for the duration of the borrow of `&self`.
+    /// - The memory referenced by the returned slice must not be mutated for the duration of the
+    ///   borrow of `&self`, except inside an [`UnsafeCell`](core::cell::UnsafeCell).
+    pub unsafe fn try_with_len<L: CBufLen>(&self, len: L) -> Option<&[T]> {
+        let len: usize = len.try_into().ok()?;
+        if len == 0 {
+            return Some(&[]);
+        }
+        if self.ptr.is_null() || len > max_slice_len::<T>() {
+            return None;
+        }
+        // SAFETY:
+        // - `self.ptr` is non-null, `len > 0`, and `len <= max_slice_len::<T>()` guarantees
+        //   `len * size_of::<T>() <= isize::MAX as usize` (`T` is non-ZST via `max_slice_len`).
+        // - By the `# Safety` contract (and `CBufPtr`'s safety invariants), `self.ptr` is properly
+        //   aligned for `T`, points to a single live allocation of at least `len` consecutively
+        //   initialized elements of `T` (so `self.ptr` + `len` cannot wrap the address space),
+        //   remains live (not deallocated) and valid for reads of `len * size_of::<T>()` bytes for
+        //   the duration of the `&self` borrow, and is not mutated during that borrow except inside
+        //   an `UnsafeCell`.
+        Some(unsafe { core::slice::from_raw_parts(self.ptr, len) })
     }
 
     /// Create a mutable slice view over the array with the given element length.
@@ -316,26 +354,66 @@ impl<T, A: Allocator> CBufPtr<T, A> {
     ///
     /// # Safety
     ///
-    /// - If `self.ptr` is non-null and `len > 0`, `self.ptr` points to at least `len` initialized,
-    ///   properly aligned elements of type `T`.
+    /// Same safety requirements as [`try_with_len_mut`](Self::try_with_len_mut).
     ///
     /// # Panics
     ///
-    /// Panics if `len` is negative or exceeds the maximum safe slice length.
+    /// Panics if `len` is negative or exceeds the maximum safe slice length. Use
+    /// [`try_with_len_mut`](Self::try_with_len_mut) to return `None` instead of panicking; note
+    /// that on a null pointer with `len > 0`, `with_len_mut` returns `&mut []` whereas
+    /// `try_with_len_mut` returns `None`.
     pub unsafe fn with_len_mut<L: CBufLen>(&mut self, len: L) -> &mut [T] {
         let Ok(len): Result<usize, _> = len.try_into() else {
             panic!("CBufPtr: len is negative");
         };
-        if self.ptr.is_null() || len == 0 {
+        if self.ptr.is_null() {
             return &mut [];
         }
-        assert!(
-            len <= max_slice_len::<T>(),
-            "CBufPtr: len {len} exceeds maximum safe slice length"
-        );
-        // SAFETY: The caller guarantees `self.ptr` is valid for reads and writes for `len`
-        // elements of type `T`, properly aligned, and unaliased for `'a`.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr, len) }
+        // SAFETY: The caller satisfies `with_len_mut`'s `# Safety` contract, which matches
+        // `try_with_len_mut`.
+        unsafe { self.try_with_len_mut(len) }
+            .unwrap_or_else(|| panic!("CBufPtr: len {len} exceeds maximum safe slice length"))
+    }
+
+    /// Fallibly create a mutable slice view over the array with the given element length.
+    ///
+    /// Returns `Some(&mut [])` when `len == 0` (even if `self` is null). Returns `None` without
+    /// panicking if `len` is negative, cannot be converted to `usize`, exceeds
+    /// `isize::MAX as usize / size_of::<T>()`, or if `self` is null while `len > 0`.
+    ///
+    /// Prefer this over [`with_len_mut`](Self::with_len_mut) at `extern "C"` boundaries where
+    /// `len` comes from a C caller and an invalid length should return an error instead of
+    /// aborting.
+    ///
+    /// # Safety
+    ///
+    /// If `self` is non-null and `len` converts to a `usize` in
+    /// `1..=isize::MAX as usize / size_of::<T>()`:
+    /// - `self` must be properly aligned for `T`, point to a single live allocation containing at
+    ///   least `len` consecutively initialized elements of `T`, and remain live (not deallocated) and
+    ///   valid for reads and writes of `len * size_of::<T>()` bytes for the duration of the borrow
+    ///   of `&mut self`.
+    /// - The memory referenced by the returned slice must not be accessed through any other
+    ///   pointer (not derived from the returned slice) for the duration of the borrow of
+    ///   `&mut self`.
+    pub unsafe fn try_with_len_mut<L: CBufLen>(&mut self, len: L) -> Option<&mut [T]> {
+        let len: usize = len.try_into().ok()?;
+        if len == 0 {
+            return Some(&mut []);
+        }
+        if self.ptr.is_null() || len > max_slice_len::<T>() {
+            return None;
+        }
+        // SAFETY:
+        // - `self.ptr` is non-null, `len > 0`, and `len <= max_slice_len::<T>()` guarantees
+        //   `len * size_of::<T>() <= isize::MAX as usize` (`T` is non-ZST via `max_slice_len`).
+        // - By the `# Safety` contract (and `CBufPtr`'s safety invariants), `self.ptr` is properly
+        //   aligned for `T`, points to a single live allocation of at least `len` consecutively
+        //   initialized elements of `T` (so `self.ptr` + `len` cannot wrap the address space),
+        //   remains live (not deallocated) and valid for reads and writes of `len * size_of::<T>()`
+        //   bytes for the duration of the `&mut self` borrow, and is not accessed through any other
+        //   pointer during that borrow.
+        Some(unsafe { core::slice::from_raw_parts_mut(self.ptr, len) })
     }
 
     /// Create a mutable vector handle with the given element length and custom [`Allocator`].
@@ -982,6 +1060,74 @@ mod tests {
     fn cslice_with_len_mut_negative_len() {
         let mut ptr = CBufPtr::<i32>::null();
         let _ = unsafe { ptr.with_len_mut(-5) };
+    }
+
+    // -----------------------------------------------------------------------
+    //  try_with_len / try_with_len_mut tests
+    // -----------------------------------------------------------------------
+
+    #[gtest]
+    fn try_with_len_valid_and_zero() {
+        let null_ptr = CBufPtr::<i32>::null();
+        assert_that!(unsafe { null_ptr.try_with_len(0) }, some(is_empty()));
+
+        let (ptr, len) = unsafe { malloc_array([10, 20, 30]) };
+        assert_that!(unsafe { ptr.try_with_len(0) }, some(is_empty()));
+        assert_that!(unsafe { ptr.try_with_len(len) }, some(container_eq([10, 20, 30])));
+        unsafe { free_array(ptr) };
+    }
+
+    #[gtest]
+    fn try_with_len_rejects_null_negative_and_oversized() {
+        let null_ptr = CBufPtr::<i32>::null();
+        assert_that!(unsafe { null_ptr.try_with_len(1) }, none());
+        assert_that!(unsafe { null_ptr.try_with_len(-1i32) }, none());
+        assert_that!(unsafe { null_ptr.try_with_len(max_slice_len::<i32>() + 1) }, none());
+        assert_that!(unsafe { null_ptr.try_with_len(usize::MAX) }, none());
+
+        let (ptr, _len) = unsafe { malloc_array([42i32]) };
+        assert_that!(unsafe { ptr.try_with_len(-1i32) }, none());
+        assert_that!(unsafe { ptr.try_with_len(i32::MIN) }, none());
+        assert_that!(unsafe { ptr.try_with_len(-5isize) }, none());
+        assert_that!(unsafe { ptr.try_with_len(max_slice_len::<i32>() + 1) }, none());
+        assert_that!(unsafe { ptr.try_with_len(usize::MAX) }, none());
+        unsafe { free_array(ptr) };
+
+        let (byte_ptr, _byte_len) = unsafe { malloc_array([7u8]) };
+        assert_that!(unsafe { byte_ptr.try_with_len(max_slice_len::<u8>() + 1) }, none());
+        assert_that!(unsafe { byte_ptr.try_with_len(usize::MAX) }, none());
+        unsafe { free_array(byte_ptr) };
+    }
+
+    #[gtest]
+    fn try_with_len_mut_valid_and_invalid() {
+        let mut null_ptr = CBufPtr::<i32>::null();
+        assert_that!(unsafe { null_ptr.try_with_len_mut(0) }.as_deref(), some(is_empty()));
+        assert_that!(unsafe { null_ptr.try_with_len_mut(1) }, none());
+        assert_that!(unsafe { null_ptr.try_with_len_mut(-1i32) }, none());
+        assert_that!(unsafe { null_ptr.try_with_len_mut(max_slice_len::<i32>() + 1) }, none());
+
+        let (mut ptr, len) = unsafe { malloc_array([5, 6, 7]) };
+        assert_that!(unsafe { ptr.try_with_len_mut(0) }.as_deref(), some(is_empty()));
+        assert_that!(unsafe { ptr.try_with_len_mut(-1i32) }, none());
+        assert_that!(unsafe { ptr.try_with_len_mut(max_slice_len::<i32>() + 1) }, none());
+        assert_that!(unsafe { ptr.try_with_len_mut(usize::MAX) }, none());
+
+        let slice = unsafe { ptr.try_with_len_mut(len) }.unwrap();
+        slice[1] = 60;
+        assert_that!(unsafe { ptr.try_with_len(len) }, some(container_eq([5, 60, 7])));
+        unsafe { free_array(ptr) };
+    }
+
+    #[gtest]
+    fn owned_c_buf_ptr_try_with_len_deref() {
+        let mut owned = OwnedCBufPtr::clone_from_slice(&[1i32, 2, 3]);
+        assert_that!(unsafe { owned.try_with_len(3) }, some(container_eq([1, 2, 3])));
+        assert_that!(unsafe { owned.try_with_len(usize::MAX) }, none());
+        let slice = unsafe { owned.try_with_len_mut(3) }.unwrap();
+        slice[0] = 9;
+        assert_that!(unsafe { owned.try_with_len(3) }, some(container_eq([9, 2, 3])));
+        assert_that!(unsafe { owned.try_with_len_mut(usize::MAX) }, none());
     }
 
     // -----------------------------------------------------------------------

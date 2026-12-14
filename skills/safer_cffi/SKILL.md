@@ -265,11 +265,12 @@ whenever every parameter is one of the safe spellings above and none depends on
 another. Make it `unsafe extern "C" fn` with a `# Safety` section when soundness
 rests on the caller:
 
-*   `(ptr, len)` *parameter* pairs that the table cannot express. Do the single
-    `unsafe` conversion at the top with a `// SAFETY:` comment naming the C
-    contract, and pass slices/references to safe code. Such a pair can also be
-    viewed through `CBufPtr`: `unsafe { CBufPtr::from_raw(p) }` then
-    `.with_len(len)`.
+*   `(ptr, len)` *parameter* pairs that the table cannot express. Take the
+    pointer as `CBufPtr<T>` and convert it once at the top with
+    `.try_with_len(len)` / `.try_with_len_mut(len)` and a `// SAFETY:` comment
+    naming the C contract (returning `None` instead of panicking on negative or
+    oversized lengths, and instead of returning `&[]` on null with a non-zero
+    length).
 *   Parameters that are only valid together, such as an array slot and its count
     (`Option<&mut CBufPtr<T>>` + `Option<&mut c_int>`, see below). Each spelling
     is safe on its own, but a safe Rust caller could pass a count that doesn't

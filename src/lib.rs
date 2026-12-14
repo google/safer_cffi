@@ -40,10 +40,11 @@
 //!
 //! - **[`CBufPtr`]**: A `#[repr(transparent)]` wrapper around `*mut T` for use in `#[repr(C)]`
 //!   struct definitions. Encodes the allocator type (defaulting to [`LibcAlloc`]). Provides
-//!   [`with_len`](CBufPtr::with_len) to get a `&[T]` slice, [`with_len_mut`](CBufPtr::with_len_mut)
-//!   to get a mutable `&mut [T]` slice, [`as_vec_mut`](CBufPtr::as_vec_mut) to create a mutable
-//!   `CVecRefMut` handle, and [`clone_and_leak`](CBufPtr::clone_and_leak) to clone a Rust slice
-//!   into a C-allocated buffer.
+//!   [`with_len`](CBufPtr::with_len) / [`try_with_len`](CBufPtr::try_with_len) to get a `&[T]`
+//!   slice, [`with_len_mut`](CBufPtr::with_len_mut) /
+//!   [`try_with_len_mut`](CBufPtr::try_with_len_mut) to get a mutable `&mut [T]` slice,
+//!   [`as_vec_mut`](CBufPtr::as_vec_mut) to create a mutable `CVecRefMut` handle, and
+//!   [`clone_and_leak`](CBufPtr::clone_and_leak) to clone a Rust slice into a C-allocated buffer.
 //!
 //! - **[`OwnedCBufPtr`]**: A `#[repr(transparent)]` wrapper around [`CBufPtr`] for `Copy` types
 //!   that automatically frees the allocated buffer on drop. Dereferences to `CBufPtr` to provide
