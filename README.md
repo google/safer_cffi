@@ -146,6 +146,9 @@ access and manipulation.
     *   `null()` → `OwnedCBufPtr<T, A>` — create a null owned buffer pointer.
     *   `from_boxed_slice(Box<[T], A>)` → `OwnedCBufPtr<T, A>` — create a new
         OwnedCBufPtr from a `Box<[T]>`, transferring ownership.
+    *   `from_vec(Vec<T, A>)` → `OwnedCBufPtr<T, A>` — transfer ownership of a
+        `Vec<T, A>`'s buffer without shrinking its capacity (returns null if
+        empty).
     *   `from_raw(raw)` → `OwnedCBufPtr<T, A>` (unsafe) — construct from a raw
         pointer, transferring ownership.
     *   `clone_from_slice(&[T])` → `OwnedCBufPtr<T>` — create a new OwnedCBufPtr

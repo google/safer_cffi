@@ -226,7 +226,9 @@ const fn const_min_u128(a: u128, b: u128) -> u128 {
 ///   initialized.
 /// - The pointer is always aligned for `T`.
 /// - If the pointer is non-null, it has been allocated with the allocator `A` with layout matching
-///   `Layout::array::<T>(len)` (and on the current thread if `A` is neither [`Send`] nor [`Sync`]).
+///   `Layout::array::<T>(cap)` for some non-zero capacity `cap >= len` (note that
+///   [`as_vec_mut`](Self::as_vec_mut) and [`as_vec_mut_in`](Self::as_vec_mut_in) additionally
+///   require `cap == len`), and on the current thread if `A` is neither [`Send`] nor [`Sync`].
 #[repr(transparent)]
 pub struct CBufPtr<T, A = LibcAlloc> {
     ptr: *mut T,
@@ -776,6 +778,48 @@ impl<T: Copy, A: DropByPtrAllocator> OwnedCBufPtr<T, A> {
         Self(CBufPtr::from_boxed_slice(slice))
     }
 
+    /// Construct an `OwnedCBufPtr` from a [`Vec`] without shrinking its allocation.
+    ///
+    /// Unlike [`from_boxed_slice`](Self::from_boxed_slice) paired with `Vec::into_boxed_slice`,
+    /// this transfers ownership of the vector's existing buffer directly without calling
+    /// `shrink_to_fit()` (avoiding an extra reallocation/copy and any OOM abort if shrinking
+    /// fails).
+    ///
+    /// Returns a null `OwnedCBufPtr` if `vec` is empty (freeing any unused capacity).
+    ///
+    /// Because the underlying allocation may have unused trailing capacity
+    /// (`vec.capacity() >= vec.len()`), the returned pointer is valid for reading/writing up to
+    /// `vec.len()` elements via [`with_len`](CBufPtr::with_len)/[`with_len_mut`](CBufPtr::with_len_mut)
+    /// and for deallocation on drop via [`DropByPtrAllocator::deallocate_by_ptr`]. Do not pass
+    /// `vec.len()` to [`as_vec_mut`](CBufPtr::as_vec_mut) / [`as_vec_mut_in`](CBufPtr::as_vec_mut_in)
+    /// unless `vec.is_empty()` or `vec.capacity() == vec.len()`; for a non-empty `vec`, pass both
+    /// `vec.len()` and `vec.capacity()` to
+    /// [`as_vec_mut_with_cap`](CBufPtr::as_vec_mut_with_cap) /
+    /// [`as_vec_mut_with_cap_in`](CBufPtr::as_vec_mut_with_cap_in) instead (for an empty `vec`, the
+    /// returned pointer is null and its effective capacity is `0`).
+    #[must_use]
+    pub fn from_vec(vec: Vec<T, A>) -> Self {
+        const {
+            assert_not_zst::<T>();
+        }
+        if vec.is_empty() {
+            return Self::null();
+        }
+        let (raw, _len, _cap, _alloc) = vec.into_raw_parts_with_allocator();
+        // SAFETY:
+        // - `assert_not_zst::<T>()` guarantees `size_of::<T>() > 0`, and `!vec.is_empty()` implies
+        //   `vec.capacity() >= vec.len() > 0`, so `raw` is a non-null, properly aligned pointer to
+        //   a live, non-zero-sized allocation from `A` with layout `Layout::array::<T>(cap)` and
+        //   `len` initialized elements.
+        // - When `A` is neither `Send` nor `Sync`, `Vec<T, A>` is `!Send` and `!Sync`, so `raw` was
+        //   allocated on the current thread.
+        // - By `DropByPtrAllocator`'s contract, the block remains valid after `_alloc` is dropped
+        //   and can be freed by pointer alone in `OwnedCBufPtr::drop` without needing `_cap`.
+        // - `T: Copy` has no drop glue, and ownership of the allocation transfers exclusively to
+        //   the returned `OwnedCBufPtr`.
+        unsafe { Self::from_raw(raw) }
+    }
+
     /// Clone the contents of a Rust slice into a new buffer allocated with a custom [`Allocator`].
     ///
     /// Returns a null `OwnedCBufPtr` for empty slices and `Err(AllocError)` on allocation failure.
@@ -994,6 +1038,158 @@ mod tests {
         let ptr = OwnedCBufPtr::from_boxed_slice(v.into_boxed_slice());
         assert!(!ptr.is_null());
         assert!(unsafe { ptr.with_len(1024) }.iter().all(|&b| b == 42));
+    }
+
+    // -----------------------------------------------------------------------
+    //  from_vec tests
+    // -----------------------------------------------------------------------
+
+    #[gtest]
+    fn from_vec_empty_is_null() {
+        use crate::CVec;
+
+        let v: CVec<u8> = CVec::new_in(LibcAlloc);
+        let ptr = OwnedCBufPtr::from_vec(v);
+        expect_true!(ptr.is_null());
+    }
+
+    #[gtest]
+    fn from_vec_empty_with_capacity_frees_and_is_null() {
+        thread_local! {
+            static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+            static DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+            static DEALLOC_BY_PTR_COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+        ALLOC_COUNT.with(|c| c.set(0));
+        DEALLOC_COUNT.with(|c| c.set(0));
+        DEALLOC_BY_PTR_COUNT.with(|c| c.set(0));
+
+        struct EmptyCapAlloc;
+
+        // SAFETY: Delegates directly to `LibcAlloc`.
+        unsafe impl Allocator for EmptyCapAlloc {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                LibcAlloc.allocate(layout)
+            }
+
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                DEALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                unsafe { LibcAlloc.deallocate(ptr, layout) };
+            }
+        }
+
+        // SAFETY: Delegates directly to `LibcAlloc::deallocate_by_ptr`.
+        unsafe impl DropByPtrAllocator for EmptyCapAlloc {
+            unsafe fn deallocate_by_ptr(ptr: NonNull<u8>) {
+                DEALLOC_BY_PTR_COUNT.with(|c| c.set(c.get() + 1));
+                unsafe { LibcAlloc::deallocate_by_ptr(ptr) };
+            }
+        }
+
+        let mut v: Vec<u8, _> = Vec::new_in(EmptyCapAlloc);
+        v.try_reserve_exact(128).expect("reserve failed");
+        expect_that!(ALLOC_COUNT.with(Cell::get), eq(1));
+
+        let ptr = OwnedCBufPtr::from_vec(v);
+        expect_true!(ptr.is_null());
+        drop(ptr);
+        expect_that!(DEALLOC_COUNT.with(Cell::get), eq(1));
+        expect_that!(DEALLOC_BY_PTR_COUNT.with(Cell::get), eq(0));
+    }
+
+    #[gtest]
+    fn from_vec_does_not_shrink_and_drops_allocator() {
+        thread_local! {
+            static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+            static SHRINK_COUNT: Cell<usize> = const { Cell::new(0) };
+            static DEALLOC_BY_PTR_COUNT: Cell<usize> = const { Cell::new(0) };
+            static DROP_COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+        ALLOC_COUNT.with(|c| c.set(0));
+        SHRINK_COUNT.with(|c| c.set(0));
+        DEALLOC_BY_PTR_COUNT.with(|c| c.set(0));
+        DROP_COUNT.with(|c| c.set(0));
+
+        struct NoShrinkAlloc;
+
+        impl Drop for NoShrinkAlloc {
+            fn drop(&mut self) {
+                DROP_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        }
+
+        // SAFETY: Delegates allocation to `LibcAlloc` and rejects `shrink` to prove
+        // `OwnedCBufPtr::from_vec` never attempts to shrink-reallocate.
+        unsafe impl Allocator for NoShrinkAlloc {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+                LibcAlloc.allocate(layout)
+            }
+
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                unsafe { LibcAlloc.deallocate(ptr, layout) };
+            }
+
+            unsafe fn shrink(
+                &self,
+                _ptr: NonNull<u8>,
+                _old_layout: Layout,
+                _new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError> {
+                SHRINK_COUNT.with(|c| c.set(c.get() + 1));
+                Err(AllocError)
+            }
+        }
+
+        // SAFETY: Delegates directly to `LibcAlloc::deallocate_by_ptr`.
+        unsafe impl DropByPtrAllocator for NoShrinkAlloc {
+            unsafe fn deallocate_by_ptr(ptr: NonNull<u8>) {
+                DEALLOC_BY_PTR_COUNT.with(|c| c.set(c.get() + 1));
+                unsafe { LibcAlloc::deallocate_by_ptr(ptr) };
+            }
+        }
+
+        let mut v = Vec::new_in(NoShrinkAlloc);
+        v.try_reserve_exact(4096).expect("reserve failed");
+        v.extend_from_slice(b"hello");
+        let orig_ptr = v.as_ptr();
+
+        let ptr = OwnedCBufPtr::from_vec(v);
+        expect_false!(ptr.is_null());
+        expect_that!(ptr.as_ptr().cast_const(), eq(orig_ptr));
+        expect_that!(ALLOC_COUNT.with(Cell::get), eq(1));
+        expect_that!(SHRINK_COUNT.with(Cell::get), eq(0));
+        expect_that!(DROP_COUNT.with(Cell::get), eq(1));
+        expect_that!(DEALLOC_BY_PTR_COUNT.with(Cell::get), eq(0));
+        expect_that!(unsafe { ptr.with_len(5) }, eq(b"hello"));
+
+        drop(ptr);
+        expect_that!(DEALLOC_BY_PTR_COUNT.with(Cell::get), eq(1));
+    }
+
+    #[gtest]
+    fn from_vec_libc_preserves_pointer_and_supports_cap_tracking() {
+        use crate::CVec;
+
+        let mut v = CVec::new_in(LibcAlloc);
+        v.try_reserve_exact(1024).expect("reserve failed");
+        v.extend_from_slice(b"abc");
+        let orig_ptr = v.as_ptr();
+        let mut len = v.len();
+        let mut cap = v.capacity();
+
+        let mut ptr = OwnedCBufPtr::from_vec(v);
+        expect_that!(ptr.as_ptr().cast_const(), eq(orig_ptr));
+        expect_that!(unsafe { ptr.with_len(len) }, eq(b"abc"));
+
+        let mut vec_ref = unsafe { ptr.as_vec_mut_with_cap(&mut len, &mut cap) };
+        vec_ref.push_back(b'd');
+        expect_that!(vec_ref.as_slice(), eq(b"abcd"));
+        drop(vec_ref);
+        // Appending within spare capacity must not reallocate.
+        expect_that!(ptr.as_ptr().cast_const(), eq(orig_ptr));
+        expect_that!(len, eq(4));
     }
 
     // -----------------------------------------------------------------------
